@@ -1,0 +1,28 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mdev -s
+{
+    echo "=== INIT RAN ==="
+    cat /proc/cmdline
+    cat /proc/mtd
+    dmesg
+} > /tmp/diag.log 2>&1
+for m in /sys/class/mtd/mtd*/name; do
+    n=$(cat "$m" 2>/dev/null)
+    dev=$(basename "$(dirname "$m")")
+    idx=${dev#mtd}
+    [ -c "/dev/mtd$idx" ] || mknod "/dev/mtd$idx" c 90 $((idx * 2)) 2>/dev/null || true
+    if [ "$n" = "reserve3" ]; then
+        nandwrite -p "/dev/mtd$idx" /tmp/diag.log 2>/dev/null || true
+    elif [ "$n" = "boot_a" ] || [ "$n" = "boot" ]; then
+        nandwrite -s 0xE00000 -p "/dev/mtd$idx" /tmp/diag.log 2>/dev/null || true
+    fi
+done
+sync
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo b > /proc/sysrq-trigger 2>/dev/null || true
+reboot -f 2>/dev/null || true
+while true; do sleep 60; done

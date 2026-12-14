@@ -1,0 +1,6 @@
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo b > /proc/sysrq-trigger 2>/dev/null || true
+/bin/busybox reboot -f 2>/dev/null || true
+while true; do /bin/busybox sleep 60; done

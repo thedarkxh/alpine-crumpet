@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Firmware, NAND dumps, boot images & ramdisks
+*.bin
+*.img
+*.cpio
+*.cpio.gz
+*.tar.gz
+*.ppm
+*.png
+*.pdf
+dumps/
+pulled/
+rootfs*/
+stock_rd/
+minrd/
+min_diag/
+rd_root_test/
+adbd_tmp/
+ram_console.bin
+reserve3_*.txt
+
+# Secrets & local Wi-Fi configs
+wpa_conf*
+wpa_supplicant.conf
+*.key
+*.pem
+
+# Compiled binaries
+watchdog_keeper
+qemu-arm-static

@@ -1,0 +1,120 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp /run /system /system/bin /data /var/run /data/misc/wifi
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+ln -sf /bin/sh /system/bin/sh
+
+set_led() {
+    echo "$1" > /sys/class/leds/red/brightness 2>/dev/null || true
+    echo "$2" > /sys/class/leds/green/brightness 2>/dev/null || true
+    echo "$3" > /sys/class/leds/blue/brightness 2>/dev/null || true
+}
+
+# GREEN = /init started
+set_led 0 255 0
+
+exec >/tmp/boot.log 2>&1
+set -x
+
+echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
+mdev -s
+
+mount_data() {
+    mount -t ubifs ubi1:userdata /data 2>/dev/null && return 0
+    mount -t ubifs ubi1_0 /data 2>/dev/null && return 0
+    mount -t ubifs /dev/ubi1_0 /data 2>/dev/null && return 0
+    mount -t ubifs ubi0:userdata /data 2>/dev/null && return 0
+    mount -t ubifs ubi0_0 /data 2>/dev/null && return 0
+    mount -t ubifs /dev/ubi0_0 /data 2>/dev/null && return 0
+    return 1
+}
+
+if ! mount_data; then
+    mtd_data=$(awk -F: '$0 ~ /"userdata"/ {gsub(/mtd/,"",$1); print $1; exit}' /proc/mtd)
+    [ -n "$mtd_data" ] && ubiattach -O 4096 -p "/dev/mtd$mtd_data" 2>/dev/null || true
+    mdev -s
+    mount_data || true
+fi
+
+if grep -q " /data " /proc/mounts; then
+    for _ in 1 2 3; do set_led 255 255 0; sleep 0.2; set_led 0 0 0; sleep 0.2; done
+else
+    for _ in 1 2 3; do set_led 255 0 0; sleep 0.2; set_led 0 0 0; sleep 0.2; done
+fi
+set_led 0 255 0
+
+hostname crumpet
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up
+
+for r in /sys/class/rfkill/rfkill*/state; do
+    echo 1 > "$r" 2>/dev/null || true
+done
+
+mkdir -p /data/misc/wifi
+[ -f /lib/firmware/wifi.cfg ] && cp /lib/firmware/wifi.cfg /data/misc/wifi/wifi.cfg 2>/dev/null || true
+
+sleep 2
+insmod /lib/modules/wlan_mt76x8_sdio_prealloc.ko || true
+insmod /lib/modules/wlan_mt76x8_sdio.ko || true
+mdev -s
+
+i=0
+while [ $i -lt 30 ] && ! ip link show wlan0 >/dev/null 2>&1; do
+    sleep 0.5
+    i=$((i + 1))
+done
+
+if ! ip link show wlan0 >/dev/null 2>&1; then
+    set_led 255 0 0
+else
+    if ip link set wlan0 up 2>&1; then
+        for _ in 1 2 3; do set_led 0 0 255; sleep 0.2; set_led 0 0 0; sleep 0.2; done
+    else
+        for _ in 1 2 3; do set_led 255 0 255; sleep 0.2; set_led 0 0 0; sleep 0.2; done
+    fi
+    wpa_supplicant -d -Dnl80211 -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf >/tmp/wpa.log 2>&1 &
+    udhcpc -i wlan0 -b -t 60 -T 2 -x hostname:crumpet &
+    (while true; do nc -l -p 23 -e /bin/sh; done) &
+    dropbear -R -p 22 &
+    set_led 0 255 128
+fi
+
+sleep 12
+{
+    echo "=== BOOT LOG ==="
+    cat /tmp/boot.log
+    echo "=== WPA LOG ==="
+    head -n 80 /tmp/wpa.log 2>&1
+    tail -n 40 /tmp/wpa.log 2>&1
+    echo "=== CMDLINE & MTD ==="
+    cat /proc/cmdline
+    cat /proc/mtd
+    ls -la /sys/class/ubi/ 2>&1
+    for u in /sys/class/ubi/ubi*_*/name; do [ -f "$u" ] && echo "$u=$(cat $u)"; done
+    echo "=== IP & IW ==="
+    ip addr
+    iw dev wlan0 info 2>&1 || true
+    iw dev wlan0 link 2>&1 || true
+    echo "=== DMESG ==="
+    dmesg | tail -n 100
+} > /tmp/full_diag.log 2>&1
+
+mtd_res3=$(awk -F: '$0 ~ /"reserve3"/ {gsub(/mtd/,"",$1); print $1; exit}' /proc/mtd)
+if [ -n "$mtd_res3" ]; then
+    nandwrite -p "/dev/mtd$mtd_res3" /tmp/full_diag.log >/tmp/nandwrite.log 2>&1 || true
+fi
+sync
+# Flash WHITE briefly to signal log write complete, then CYAN
+set_led 255 255 255
+sleep 0.5
+set_led 0 255 128
+
+while true; do
+    sleep 60
+done

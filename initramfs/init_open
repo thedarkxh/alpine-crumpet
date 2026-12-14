@@ -1,0 +1,114 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp /run /system /system/bin /data /var/run /data/misc/wifi
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+
+# 1. Instant visual proof that /init ran: toggle the IS31FL3236 LED ring
+for l in /sys/class/leds/*/brightness; do echo 0 > "$l" 2>/dev/null || true; done
+sleep 1
+for l in /sys/class/leds/*/brightness; do echo 255 > "$l" 2>/dev/null || true; done
+
+exec >/tmp/boot.log 2>&1
+set -x
+
+echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
+mdev -s
+
+hostname crumpet
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up
+
+# 2. Bring up USB gadget (ACM serial / RNDIS) over existing USB jumpers
+echo 1 > /sys/module/musb_hdrc/parameters/musb_skip_charge_detect 2>/dev/null || true
+if [ -d /sys/class/android_usb/android0 ]; then
+    echo 0 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+    echo 0E8D > /sys/class/android_usb/android0/idVendor 2>/dev/null || true
+    echo 200A > /sys/class/android_usb/android0/idProduct 2>/dev/null || true
+    echo "acm" > /sys/class/android_usb/android0/functions 2>/dev/null || \
+        echo "rndis,acm" > /sys/class/android_usb/android0/functions 2>/dev/null || \
+        echo "rndis" > /sys/class/android_usb/android0/functions 2>/dev/null || true
+    echo 1 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+fi
+echo 1 > /sys/devices/platform/mt_usb/cmode 2>/dev/null || true
+sleep 1
+mdev -s
+for uif in rndis0 usb0; do
+    ip link set "$uif" up 2>/dev/null || true
+    ip addr add 192.168.7.2/24 dev "$uif" 2>/dev/null || true
+done
+(while true; do
+    if [ -c /dev/ttyGS0 ]; then
+        /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    fi
+    sleep 1
+done) &
+
+# 3. Wi-Fi bring-up
+ln -sf /lib/firmware /vendor/firmware 2>/dev/null || true
+ln -sf /lib/firmware /etc/firmware 2>/dev/null || true
+for r in /sys/class/rfkill/rfkill*/state; do
+    echo 1 > "$r" 2>/dev/null || true
+done
+[ -f /lib/firmware/wifi.cfg ] && cp /lib/firmware/wifi.cfg /data/misc/wifi/wifi.cfg 2>/dev/null || true
+
+sleep 2
+insmod /lib/modules/wlan_mt76x8_sdio_prealloc.ko || true
+insmod /lib/modules/wlan_mt76x8_sdio.ko || true
+mdev -s
+
+i=0
+while [ $i -lt 30 ] && ! ip link show wlan0 >/dev/null 2>&1; do
+    sleep 0.5
+    i=$((i + 1))
+done
+
+ip link set wlan0 up 2>&1 || true
+ip addr add 10.42.0.2/24 dev wlan0 2>/dev/null || true
+
+(
+    while true; do
+        if ! iw dev wlan0 link 2>/dev/null | grep -q "Connected to"; then
+            iw dev wlan0 connect crumpet_setup 2>&1 || true
+        fi
+        {
+            echo "=== BOOT LOG ==="
+            cat /tmp/boot.log
+            echo "=== MTD ==="
+            cat /proc/mtd
+            echo "=== IP & IW ==="
+            ip addr
+            iw dev wlan0 link 2>&1 || true
+            echo "=== DMESG ==="
+            dmesg | tail -n 80
+        } > /tmp/telemetry.txt
+        nc -w 2 192.168.7.1 9999 < /tmp/telemetry.txt 2>/dev/null || true
+        nc -w 2 10.42.0.1 9999 < /tmp/telemetry.txt 2>/dev/null || true
+        if [ ! -f /tmp/nand_dumped ]; then
+            touch /tmp/nand_dumped
+            for m in /sys/class/mtd/mtd*/name; do
+                n=$(cat "$m" 2>/dev/null)
+                dev=$(basename "$(dirname "$m")")
+                idx=${dev#mtd}
+                [ -c "/dev/mtd$idx" ] || mknod "/dev/mtd$idx" c 90 $((idx * 2)) 2>/dev/null || true
+                if [ "$n" = "reserve3" ]; then
+                    nandwrite -p "/dev/mtd$idx" /tmp/telemetry.txt 2>/dev/null || true
+                elif [ "$n" = "boot_a" ] || [ "$n" = "boot" ]; then
+                    nandwrite -s 0xE00000 -p "/dev/mtd$idx" /tmp/telemetry.txt 2>/dev/null || true
+                fi
+            done
+            sync
+        fi
+        sleep 4
+    done
+) &
+(while true; do nc -l -p 23 -e /bin/sh; done) &
+dropbear -R -p 22 &
+
+while true; do
+    sleep 60
+done
